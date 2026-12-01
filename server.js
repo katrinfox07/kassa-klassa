@@ -1390,6 +1390,11 @@ function sendManifest(res, { name, short, start, id }) {
   }));
 }
 const SIGNUP_OPEN = process.env.SIGNUP === 'open'; // пока сервис закрыт: без регистрации и рекламы на главной
+// Доступ к страницам класса (родители, учителя, учебники, чеки). По умолчанию ЗАКРЫТ для всех:
+// открыто только администратору класса после входа. Открыть обратно - переменная SITE=open.
+const SITE_OPEN = process.env.SITE === 'open';
+const CLOSED_HTML = '<!doctype html><html lang="ru" translate="no"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow"><title>Касса класса</title><link rel="icon" href="/icon.svg?v=2"><link rel="stylesheet" href="/app.css"></head><body><main style="min-height:80vh;display:grid;place-items:center;text-align:center;padding:24px"><div><img src="/icon.svg" alt="" style="width:72px;height:72px;margin-bottom:12px"><h1 style="font-size:28px;margin:0 0 6px">Доступ закрыт</h1><p class="muted">Страница временно недоступна.</p></div></main></body></html>';
+const ownsClass = (u, c) => !!u && (u.is_owner || c.user_id === u.id);
 const PAGES = { '/': SIGNUP_OPEN ? 'landing.html' : 'soon.html', '/account': 'account.html', '/owner': 'owner.html', '/oferta': 'oferta.html', '/privacy': 'privacy.html' };
 
 
@@ -1433,6 +1438,7 @@ const server = http.createServer(async (req, res) => {
           c = q('SELECT * FROM classes WHERE slug=?').get(params.slug);
           if (!c) throw new HttpError(404, 'Класс не найден');
           if (r.admin && c.user_id !== u.id && !u.is_owner) throw new HttpError(403, 'Это не ваш класс');
+          if (!SITE_OPEN && !ownsClass(u, c)) throw new HttpError(403, 'Доступ закрыт');
           if (r.write && c.paid_until < today() && !u.is_owner) throw new HttpError(402, `Подписка закончилась ${c.paid_until.split('-').reverse().join('.')}. Продлите её, чтобы вносить изменения. Данные сохранены.`);
         }
         const body = r.raw || req.method === 'GET' || req.method === 'DELETE' && !+req.headers['content-length'] ? {} : await readBody(req);
@@ -1440,6 +1446,7 @@ const server = http.createServer(async (req, res) => {
       }
       return fail(res, 404, 'Не найдено');
     }
+    if (!SITE_OPEN && (p.startsWith('/uploads/') || p.startsWith('/b/')) && !currentUser(req)) return fail(res, 403, 'Доступ закрыт');
     if (p.startsWith('/uploads/') && (p.includes('/chek-') || p.includes('/qr-'))) return serveFile(res, path.join(UPLOAD_DIR, path.basename(p)), 'public, max-age=31536000, immutable');
     const bm = /^\/b\/(\d+)\/(\d+)\.jpg$/.exec(p);
     if (bm) { res.setHeader('X-Robots-Tag', 'noindex, nofollow'); return serveFile(res, path.join(BOOK_DIR, bm[1], bm[2] + '.jpg'), 'public, max-age=31536000, immutable'); }
@@ -1447,7 +1454,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/manifest.webmanifest') return sendManifest(res, { name: 'Касса класса', short: 'Касса класса', start: '/account' });
     const mm = /^\/c\/([a-z0-9-]+)\/manifest\.webmanifest$/.exec(p);
     if (mm) {
-      const c = q('SELECT slug, title FROM classes WHERE slug=?').get(mm[1]); if (!c) return fail(res, 404, 'Не найдено');
+      const c = q('SELECT slug, title, user_id FROM classes WHERE slug=?').get(mm[1]); if (!c) return fail(res, 404, 'Не найдено');
+      if (!SITE_OPEN && url.searchParams.get('admin') !== '1' && !ownsClass(currentUser(req), c)) return fail(res, 403, 'Доступ закрыт');
       const admin = url.searchParams.get('admin') === '1', teacher = url.searchParams.get('t') === '1';
       if (teacher) return sendManifest(res, { name: 'Учитель: ' + c.title, short: c.title, start: `/c/${c.slug}/uchitel`, id: `/c/${c.slug}/uchitel` });
       return sendManifest(res, { name: (admin ? 'Администратор: ' : 'Касса: ') + c.title, short: admin ? 'Администратор' : 'Касса класса', start: `/c/${c.slug}${admin ? '/admin' : ''}`, id: `/c/${c.slug}${admin ? '/admin' : ''}` });
@@ -1457,7 +1465,10 @@ const server = http.createServer(async (req, res) => {
     if (um) { res.writeHead(301, { Location: `/c/${um[1]}/uchitel` }); return res.end(); }
     const cm = /^\/c\/([a-z0-9-]+)(\/admin|\/uchitel|\/t\/[A-Za-z0-9]{8,20})?\/?$/.exec(p);
     if (cm) {
-      const c = q('SELECT slug, title FROM classes WHERE slug=?').get(cm[1]);
+      const c = q('SELECT slug, title, user_id FROM classes WHERE slug=?').get(cm[1]);
+      if (!SITE_OPEN && cm[2] !== '/admin' && !(c && ownsClass(currentUser(req), c))) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end(CLOSED_HTML);
+      }
       if (!c) { res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' }); return res.end('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><p style="font:18px system-ui;padding:24px">Класс не найден. Проверьте ссылку.</p><p style="font:16px system-ui;padding:0 24px"><a href="/">На главную</a></p>'); }
       const isAdm = cm[2] === '/admin', isT = cm[2] === '/uchitel';
       const html = fs.readFileSync(path.join(PUBLIC_DIR, isAdm ? 'admin.html' : 'index.html'), 'utf8')
